@@ -1,7 +1,7 @@
 # dx-zcode 优化改进实施方案
 
-> 依据：第一轮全量审计（13 文件 ~9000 行）+ 深度审计（五链路 + DSH「编号9999」会话实测）。
-> 实测基线（session-c87ac071，dx-zcode/GLM-5.3-Flash，10 轮 agent 工作流）：
+> 依据：第一轮全量审计（13 文件 ~9000 行）+ 深度审计（五链路 + DSH 长工具流会话实测）。
+> 实测基线（示例长会话，dx-zcode/GLM-5.3-Flash，10 轮 agent 工作流）：
 > 缓存命中 70.2%（cacheRead 667,712 / 输入 951,279）、TTFT 均值 12.5s、llmRetry 空、
 > 工作区解析正确落到真实项目目录。
 
@@ -85,7 +85,7 @@
 - **位置**：`lib/index.js` promptOf（~810 行）。
 - **改法**：user 消息一律 `[user]\n` 前缀（删掉 `hasAssistant` 条件），system/assistant 不变 →
   多轮间前缀稳定，上游前缀缓存从轮 2 起稳定命中。
-- **验收**：`编号9999` 型会话第二轮起 cacheReadTokens > 0（对比修复前 T5=0）。
+- **验收**：长工具流会话第二轮起 cacheReadTokens > 0（对比修复前 T5=0）。
 
 ### B5. bindSession 真 LRU
 - **位置**：`lib/pool.js` bindSession（~410 行）。
@@ -177,7 +177,7 @@
 
 - **D1 会话复用压 TTFT**：同一 DSH 会话复用 CLI session（TTL + failover 失效），可再压
   12.5s 中的 create+setModel+subscribe 三连；收益明显但复杂化 failover，先观察 B 批修完的 TTFT。
-- **D2 子代理 provider `zcode` 死引用**：编号9999 的 subagentModelSelectionPolicy 引用了
+- **D2 子代理 provider `zcode` 死引用**：某实测会话的 subagentModelSelectionPolicy 引用了
   provider `zcode`（不在别名集 dx-zcode/dxzcode/zcode-cli）。若属本插件意图，把 `zcode`
   加进 registerAdapter 别名；若是其它 provider 则忽略。
 
@@ -206,7 +206,7 @@
 6. state 响应无 token 字段。
 
 **手工（面板）**：双账号 claim/启停/移除、额度显示与实际一致、logs 页 2s 轮询稳定、
-编号9999 型长会话跑 3 轮看 TTFT 与 cacheRead。
+长工具流会话跑 3 轮看 TTFT 与 cacheRead。
 
 **发布**：每批 → `node bin/install-tgz.mjs` → 重启 DSH → audit-live → 面板冒烟 → git tag。
 
@@ -231,7 +231,7 @@
 要点：
 - 22:14 的 GLM-5.3 风暴 = failover 逐号试错（B6 已定位投放/兜底缺陷），5 号全灭；
 - Flash 两次超时吃满 600s 且第二次 failover 又 600s（无 AbortSignal、无看门狗）；
-- 「没有缓存」是全失败的副作用：失败回合无 usage 可记；历史成功轮（编号9999，70.2% 命中）
+- 「没有缓存」是全失败的副作用：失败回合无 usage 可记；历史成功轮（长工具流会话，70.2% 命中）
   在内存环形缓冲（200 条/24h、重启清空）中已滚出；
 - 面板额度显示正常（5 号各 ~5 亿福利单位），与日志失败不矛盾——烧的是 coding-plan 通道，
   福利 Flash 通道本身可用。
@@ -264,27 +264,27 @@
 - 保留的只有**账号级 failover（同模型换号）**与 B13 快速失败路径。
 - 新增 stream() 快速失败：knownRoute 在全部启用账号上被标记 → 直接聚合报错并写调用记录。
 
-### 9.2 v0.2.2（2026-11-21 上午，编号8888 实测驱动）
+### 9.2 v0.2.2（2026-11-21 上午，长会话实测驱动）
 
-- 0.2.1 经 DSH 重启后实测：编号8888 首轮成功（ttft 7.6s、tps 51.9、缓存命中 77%、无重试），
+- 0.2.1 经 DSH 重启后实测：长会话首轮成功（ttft 7.6s、tps 51.9、缓存命中 77%、无重试），
   B13 黑名单无误伤、A3 token 不再回传、B4 前缀恒定生效。
 - **暴露 B14 设计缺陷**：聚合记账只在终态写 → 长回合（T1 355s）与 failover 进行中面板
   调用记录完全空白，操作者误判为异常。修复：每次 attempt 失败实时记账（phase:'attempt' +
   attempt 编号），终态聚合条保留。
 
-### 9.3 v0.2.3（2026-11-21，编号8888 轨迹反馈驱动）
+### 9.3 v0.2.3（2026-11-21，轨迹反馈驱动）
 
 - **轨迹降噪**：新增 toolMarkerMode 配置（all / fold-reads / none，默认 fold-reads）——
   Read/Grep/Glob 等读取类工具折叠为一次「📖 读取文件中…」突发标记，只高亮写入/命令/异常类
   工具；突发遇非读取事件自动重置。修复"审计任务轨迹被十几条 Read 标记刷屏、不像正常思考"的体验。
 - **D3 首轮预热**：pool.load() 完成后后台预热主账号 app-server（unref、失败不影响主流程），
   首条消息 TTFT 预计省 3-8s。
-- **D5 明确不做**：总超时保持 600s——编号8888 T1 合法跑了 355s，紧超时会误杀正常长 agent
+- **D5 明确不做**：总超时保持 600s——实测 T1 合法跑了 355s，紧超时会误杀正常长 agent
   回合；挂起防护已由看门狗（首事件 120s / 停摆 60s / 总预算 15min）承担。
 - 上下文压力 44% 现象已定性：pressure = 最近一轮 CLI 输入总量（uncached+cacheRead），反映
   agent 工作负载而非对话膨胀；surfaceTokens 实测 41,280 = 4.1%，不跨轮累积，无需修改。
 
-### 9.4 v0.2.4（2026-11-21 中午，编号8888 长任务被杀事故）
+### 9.4 v0.2.4（2026-11-21 中午，长任务超时调优）
 
 - **实锤**：面板 4 条记录全部为 600s 整的回合超时——审计/修复类 agent 回合合法耗时 >10 分钟，
   被 turnTimeoutMs=600s 默认值在整 10 分钟处掐死（T1 355s 能活、更长的撞墙）。

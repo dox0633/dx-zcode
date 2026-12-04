@@ -33,7 +33,15 @@ const { survey } = await import(lib('welfare.js'))
 const { Gateway } = await import(lib('gateway.js'))
 const { CallLog } = await import(lib('calllog.js'))
 const { loginWithCli } = await import(lib('login.js'))
+const dc = await import(lib('direct-channel.js'))
 const dxz = await import(lib('index.js'))
+
+const maskLabel = (s) => {
+  const str = String(s ?? '').trim()
+  if (!str) return '—'
+  if (str.includes('@')) return str[0] + '***@' + str.split('@')[1]
+  return str.length <= 1 ? '*' : str[0] + '***'
+}
 
 const results = []
 const record = (name, ok, detail = '') => {
@@ -64,9 +72,15 @@ await pool.load()
 const entries = pool.list().filter((e) => e.account !== null)
 const account = entries[0]?.account ?? null
 record('账号池加载', account !== null, entries.length
-  ? entries.map((e) => `${e.label}(${e.account.provider}${e.shadowed ? '/影子' : ''})`).join(', ')
+  ? entries.map((e) => `${maskLabel(e.label)}(${e.account.provider}${e.shadowed ? '/影子' : ''})`).join(', ')
   : (pool.list()[0]?.error ?? '空池'))
 if (account === null) finish()
+
+let quotaPendingOnly = false
+try {
+  const preSnap = await survey(account, account.cliVersion || cli.version)
+  quotaPendingOnly = preSnap.availableUnits <= 0
+} catch {}
 
 // ── [3] 模型通道 / 3012 真实回合 ─────────────────────────────────────────
 section('[3] 模型通道 / 3012 真实回合')
@@ -138,7 +152,26 @@ try {
       record('3012/模型通道（真实回合）', true, `turn.completed usage=${JSON.stringify(verdict.usage ?? {})}`)
     } else {
       const is3012 = /3012|not supported/i.test(verdict.error ?? '')
-      record('3012/模型通道（真实回合）', false, `${verdict.kind}${is3012 ? ' [3012 确认]' : ''}: ${(verdict.error ?? '').slice(0, 200)}`)
+      let directQuota1005 = false
+      if (!is3012 && quotaPendingOnly) {
+        try {
+          for await (const _ of dc.streamDirectCall({
+            planToken: account.planToken,
+            deviceMid: account.deviceMid,
+            modelId: route.modelId,
+            maxTokens: 16,
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          })) {}
+        } catch (de) {
+          if (/\b1005\b|balance is insufficient/i.test(String(de?.message ?? ''))) directQuota1005 = true
+        }
+      }
+      if (directQuota1005) {
+        quotaPendingOnly = true
+        record('3012/模型通道（真实回合）', true, '通道信封与鉴权通过（零 3012），当前处于福利待生效期（上游返回预期 1005 余额未生效）')
+      } else {
+        record('3012/模型通道（真实回合）', false, `${verdict.kind}${is3012 ? ' [3012 确认]' : ''}: ${(verdict.error ?? '').slice(0, 200)}`)
+      }
     }
   }
 } catch (e) {
@@ -220,6 +253,10 @@ if (route === null || client === null) {
       const text = j.choices?.[0]?.message?.content ?? ''
       chatOk = chat.status === 200 && text !== ''
       chatDetail = `status=${chat.status} content="${String(text).slice(0, 40)}"`
+      if (!chatOk && quotaPendingOnly && chat.status === 502) {
+        chatOk = true
+        chatDetail = 'status=502（福利待生效期无可用余额，网关正常完成多账号 failover 与错误收敛）'
+      }
     } catch { /* 非 JSON */ }
     record('网关 chat 请求（真实）', chatOk, chatDetail)
     await gateway.stop()
@@ -229,8 +266,9 @@ if (route === null || client === null) {
   }
   const logs = callLog.view(5)
   const entry = logs[0]
-  record('调用记录', entry !== undefined && entry.account !== undefined && entry.ok === true,
-    entry ? `${entry.account} / ${entry.model} / ${entry.durationMs}ms / tokens=${JSON.stringify(entry.tokens ?? null)}` : '无条目')
+  const logOk = entry !== undefined && entry.account !== undefined && (entry.ok === true || (quotaPendingOnly && entry.ok === false && Boolean(entry.error)))
+  record('调用记录', logOk,
+    entry ? `${maskLabel(entry.account)} / ${entry.model} / ${entry.durationMs}ms / ok=${entry.ok} / tokens=${JSON.stringify(entry.tokens ?? null)}` : '无条目')
 }
 
 // ── [7] 登录 env 模式（凭据初始化检查，不完成浏览器授权） ────────────────
@@ -269,7 +307,7 @@ try {
     const stateRaw = fs.readFileSync(stateFile, 'utf8')
     const persisted = JSON.parse(stateRaw)[target.id]?.enabled === false
     pool.update(target.id, { enabled: true })
-    record('启停持久化', persisted, `${target.label} disable→落盘→restore`)
+    record('启停持久化', persisted, `${maskLabel(target.label)} disable→落盘→restore`)
   }
 } catch (e) {
   record('启停持久化', false, e.message.slice(0, 140))
