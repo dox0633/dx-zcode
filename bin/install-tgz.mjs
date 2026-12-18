@@ -92,7 +92,15 @@ log(`      bundles: ${manifest.dsh.profile.bundles.join(", ")}`);
 
 // ── 4. pnpm install ────────────────────────────────────────────────────
 log("[4/5] pnpm install（profile 内）...");
-sh("pnpm", ["install"], PROFILE);
+const dshRuntimeDir = path.join(os.homedir(), ".dsh", "dsh-runtimes", "dsh-primary-runtime", "dependencies");
+const dshNode = path.join(dshRuntimeDir, "node", "bin", process.platform === "win32" ? "node.exe" : "node");
+const dshPnpmCjs = path.join(dshRuntimeDir, "pnpm", "bin", "pnpm.cjs");
+if (fs.existsSync(dshNode) && fs.existsSync(dshPnpmCjs)) {
+  const r = spawnSync(dshNode, [dshPnpmCjs, "install"], { cwd: PROFILE, encoding: "utf8" });
+  if (r.status !== 0) die(`DSH 内置 pnpm install 失败 (exit ${r.status})\n${r.stderr || r.stdout}`);
+} else {
+  sh("pnpm", ["install"], PROFILE);
+}
 
 // ── 5. 校验 ────────────────────────────────────────────────────────────
 const installedPkg = path.join(PROFILE, "node_modules", NAME, "package.json");

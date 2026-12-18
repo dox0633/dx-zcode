@@ -100,16 +100,46 @@ test('gateway: anthropic system + content blocks（image 落占位符）', () =>
 })
 
 // ── welfare.js：归一化 + per-plan 验证码流 ────────────────────────────────────
-const { normalizeDelivery, resolveApiAppVersion, apiHeaders, survey, claimAll: welfareClaimAll } = await import('../lib/welfare.js')
-test('welfare: resolveApiAppVersion 旧版本提升至 4.0.0，高版本保留', () => {
-  assert.strictEqual(resolveApiAppVersion(''), '4.0.0')
-  assert.strictEqual(resolveApiAppVersion('unknown'), '4.0.0')
-  assert.strictEqual(resolveApiAppVersion('3.18.2-47'), '4.0.0')
-  assert.strictEqual(resolveApiAppVersion('3.19.0'), '4.0.0')
-  assert.strictEqual(resolveApiAppVersion('4.0.0'), '4.0.0')
-  assert.strictEqual(resolveApiAppVersion('4.1.2'), '4.1.2')
+const {
+  normalizeDelivery,
+  MIN_API_APP_VERSION,
+  compareSemver,
+  readVersionFromAsar,
+  detectInstalledDesktopVersion,
+  resolveApiAppVersion,
+  apiHeaders,
+  survey,
+  claimAll: welfareClaimAll,
+} = await import('../lib/welfare.js')
+await test('welfare: resolveApiAppVersion 抬升旧版本、支持自动跟随本机桌面端更高版本', () => {
+  assert.strictEqual(resolveApiAppVersion('', { detectedVersion: '' }), MIN_API_APP_VERSION)
+  assert.strictEqual(resolveApiAppVersion('unknown', { detectedVersion: '' }), MIN_API_APP_VERSION)
+  assert.strictEqual(resolveApiAppVersion('3.18.2-47', { detectedVersion: '' }), MIN_API_APP_VERSION)
+  assert.strictEqual(resolveApiAppVersion('4.0.0', { detectedVersion: '' }), MIN_API_APP_VERSION)
+  assert.strictEqual(resolveApiAppVersion('4.2.1', { detectedVersion: '' }), '4.2.1')
+  assert.strictEqual(resolveApiAppVersion('4.5.0', { detectedVersion: '' }), '4.5.0')
+  // 本机桌面端升级到更高版本时自动跟随，且显式更高版本保留
+  assert.strictEqual(resolveApiAppVersion('3.18.2-47', { detectedVersion: '4.8.0' }), '4.8.0')
+  assert.strictEqual(resolveApiAppVersion('4.2.1', { detectedVersion: '4.8.0' }), '4.8.0')
+  assert.strictEqual(resolveApiAppVersion('5.0.0', { detectedVersion: '4.8.0' }), '5.0.0')
+
+  // 构造最小合法 ASAR 验证 readVersionFromAsar 纯 Node 解析
+  const fakeAsar = path.join(sandbox, 'fake-app.asar')
+  const pkgBytes = Buffer.from(JSON.stringify({ name: '@zcode/desktop', version: '4.9.3' }), 'utf8')
+  const headerJson = Buffer.from(JSON.stringify({ files: { 'package.json': { size: pkgBytes.length, offset: '0' } } }), 'utf8')
+  const alignedJsonLen = Math.ceil(headerJson.length / 4) * 4
+  const headerPickle = Buffer.alloc(16 + alignedJsonLen)
+  headerPickle.writeUInt32LE(4, 0)
+  headerPickle.writeUInt32LE(8 + alignedJsonLen, 4)
+  headerPickle.writeUInt32LE(4 + alignedJsonLen, 8)
+  headerPickle.writeUInt32LE(headerJson.length, 12)
+  headerJson.copy(headerPickle, 16)
+  fs.writeFileSync(fakeAsar, Buffer.concat([headerPickle, pkgBytes]))
+  assert.strictEqual(readVersionFromAsar(fakeAsar), '4.9.3')
+  assert.strictEqual(detectInstalledDesktopVersion({ candidates: [fakeAsar] }), '4.9.3')
+
   const hdrs = apiHeaders({ planToken: 'a.b.c', deviceMid: 'mid' }, '3.18.2-47')
-  assert.strictEqual(hdrs['X-ZCode-App-Version'], '4.0.0')
+  assert.ok(compareSemver(hdrs['X-ZCode-App-Version'], MIN_API_APP_VERSION) >= 0)
 })
 test('welfare: normalizeDelivery 提取 plan 卡片', () => {
   const cards = normalizeDelivery({ zcode_plan: { plan_id: 'p1', name: 'N', ends_at: 0, starts_at: 0, entitlements: [{ grant_units: 100, capabilities: ['x'] }] } })
@@ -351,16 +381,68 @@ await test('calllog: input_tokens 含缓存时扣减', () => {
   assert.strictEqual(t.input, 1000)
 })
 
-// ── direct-channel.js：版本门禁抬升 + 非 SSE JSON 显式归因 + CRLF SSE ──────────
-const { buildDirectHeaders, streamDirectCall } = await import('../lib/direct-channel.js')
-await test('direct-channel: 默认及旧版本请求头抬升至 >= 4.0.0', () => {
+// ── direct-channel.js：版本门禁抬升 + 非 SSE JSON 显式归因 + CRLF SSE + 多模态图片 ──
+const { buildDirectHeaders, mapMessages, streamDirectCall } = await import('../lib/direct-channel.js')
+const { extractGatewayImages } = await import('../lib/gateway.js')
+await test('direct-channel: mapMessages 多模态图片映射（DSH attachment + tool_result + offloaded）', () => {
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64')
+  const reqImages = new Map([
+    ['sha256:aaa111', { data: new Uint8Array(pngBytes), mediaType: 'image/png', width: 1, height: 1, bytes: pngBytes.length }],
+  ])
+  const mapped = mapMessages([
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '这是什么颜色？' },
+        { type: 'image', attachment: { attachmentId: 'sha256:aaa111', name: 'red.png', width: 1, height: 1, mediaType: 'image/png' } },
+        { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:bbb222', name: 'old.png' } },
+      ],
+    },
+    {
+      role: 'tool',
+      toolCallId: 'call_1',
+      content: [
+        { type: 'text', text: '截图如下' },
+        { type: 'image', attachment: { attachmentId: 'sha256:aaa111', name: 'shot.png', width: 1, height: 1, mediaType: 'image/png' } },
+      ],
+    },
+  ], {
+    requestImages: reqImages,
+    handleText: (ref) => `[Image ${ref.name}]`,
+    offloadedText: (ref) => `[omitted ${ref.name}]`,
+  })
+  assert.strictEqual(mapped.length, 1, '连续 user 与 tool_result 合并为单条 user 轮次')
+  const blocks = mapped[0].content
+  assert.ok(blocks.some((b) => b.type === 'text' && b.text === '这是什么颜色？'))
+  assert.ok(blocks.some((b) => b.type === 'text' && b.text === '[Image red.png]'))
+  assert.ok(blocks.some((b) => b.type === 'image' && b.source?.type === 'base64' && b.source?.media_type === 'image/png' && b.source?.data === pngBytes.toString('base64')))
+  assert.ok(blocks.some((b) => b.type === 'text' && b.text === '[omitted old.png]'))
+  const toolRes = blocks.find((b) => b.type === 'tool_result')
+  assert.ok(toolRes && Array.isArray(toolRes.content) && toolRes.content.some((c) => c.type === 'image' && c.source?.media_type === 'image/png'))
+})
+await test('gateway: extractGatewayImages 解析 OpenAI data URI 与 Anthropic base64 图片', () => {
+  const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  const oai = extractGatewayImages({
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${b64}` } }] }],
+  })
+  assert.strictEqual(oai.length, 1)
+  assert.strictEqual(oai[0].kind, 'image')
+  assert.strictEqual(oai[0].mimeType, 'image/png')
+  assert.strictEqual(oai[0].dataBase64, b64)
+  const ant = extractGatewayImages({
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } }] }],
+  })
+  assert.strictEqual(ant.length, 1)
+  assert.strictEqual(ant[0].mimeType, 'image/jpeg')
+})
+await test('direct-channel: 默认及旧版本请求头抬升至 >= MIN_API_APP_VERSION，高版本保留', () => {
   const hDefault = buildDirectHeaders({ planToken: 'p', deviceMid: 'm' })
-  assert.strictEqual(hDefault['X-ZCode-App-Version'], '4.0.0')
-  assert.ok(hDefault['user-agent'].startsWith('ZCode/4.0.0 '))
+  assert.ok(compareSemver(hDefault['X-ZCode-App-Version'], MIN_API_APP_VERSION) >= 0)
+  assert.ok(hDefault['user-agent'].startsWith(`ZCode/${hDefault['X-ZCode-App-Version']} `))
   const hOld = buildDirectHeaders({ planToken: 'p', deviceMid: 'm' }, '3.18.2-47')
-  assert.strictEqual(hOld['X-ZCode-App-Version'], '4.0.0')
-  const hNew = buildDirectHeaders({ planToken: 'p', deviceMid: 'm' }, '4.2.1')
-  assert.strictEqual(hNew['X-ZCode-App-Version'], '4.2.1')
+  assert.ok(compareSemver(hOld['X-ZCode-App-Version'], MIN_API_APP_VERSION) >= 0)
+  const hNew = buildDirectHeaders({ planToken: 'p', deviceMid: 'm' }, '9.9.9')
+  assert.strictEqual(hNew['X-ZCode-App-Version'], '9.9.9')
 })
 await test('direct-channel: 非 SSE JSON 显式抛错 + CRLF SSE 正常解析', async () => {
   const realFetch = globalThis.fetch
