@@ -7,7 +7,7 @@
 | 问题 | 解决方式 |
 |---|---|
 | **3012 / 风控** | 模型流量完全交给官方 CLI 的 app-server 发出，插件不拼任何 HTTP envelope |
-| **一键领取福利** | `marketing/touch` 探测 + `billing/claim` 领取，阿里云无感验证自动求解 |
+| **一键领取福利** | `marketing/touch` 探测 + `billing/claim` 领取，动态拉取服务端验证码配置，阿里云无感验证单实例复用自动求解 |
 | **多账号** | 按数据根组织账号池，支持本机登录 + 外部目录 + Z·SWITCH 账号库 |
 | **网关转发** | 本地 `127.0.0.1` HTTP，同时说 OpenAI 与 Anthropic 两套协议 |
 
@@ -146,13 +146,13 @@ node bin\install-tgz.mjs
 | `zcodeDataBaseDir` | 自动 | ZCode 数据根，留空读 `setting.json` 的 `dataBaseDir` |
 | `extraDataDirs` | `[]` | 额外账号数据根（多账号） |
 | `zswitchDataRoot` | 自动 | Z·SWITCH 账号库根目录 |
-| `providerId` | `zcode-cli` | 注册给 DSH 的 provider id |
+| `providerId` | `dx-zcode` | 注册给 DSH 的 provider id |
 | `gatewayEnabled` | `false` | 启动本地网关 |
 | `gatewayPort` | `8788` | 网关端口 |
 | `gatewayHost` | `127.0.0.1` | 网关监听地址 |
 | `gatewayAuthToken` | 空 | 网关鉴权密钥 |
 | `autoClaimMinutes` | `0` | 自动领取间隔（分钟），0 关闭 |
-| `turnTimeoutMs` | `600000` | 单轮超时 |
+| `turnTimeoutMs` | `1800000` | 单轮总超时（默认 30 分钟） |
 | `appServerTimeoutMs` | `120000` | app-server 请求超时 |
 
 ---

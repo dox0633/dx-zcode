@@ -103,14 +103,19 @@ test('gateway: anthropic system + content blocks（image 落占位符）', () =>
 const {
   normalizeDelivery,
   MIN_API_APP_VERSION,
+  DEFAULT_CAPTCHA_CONFIG,
+  resetWelfareRuntime,
+  fetchClientCaptchaConfig,
   compareSemver,
   readVersionFromAsar,
   detectInstalledDesktopVersion,
   resolveApiAppVersion,
   apiHeaders,
   survey,
+  claim: welfareClaim,
   claimAll: welfareClaimAll,
 } = await import('../lib/welfare.js')
+const { normalizeCaptchaConfig, parseCaptchaResult, pickFreePort } = await import('../lib/captcha.js')
 await test('welfare: resolveApiAppVersion 抬升旧版本、支持自动跟随本机桌面端更高版本', () => {
   assert.strictEqual(resolveApiAppVersion('', { detectedVersion: '' }), MIN_API_APP_VERSION)
   assert.strictEqual(resolveApiAppVersion('unknown', { detectedVersion: '' }), MIN_API_APP_VERSION)
@@ -147,13 +152,14 @@ test('welfare: normalizeDelivery 提取 plan 卡片', () => {
   assert.strictEqual(cards[0].grantUnits, 100)
 })
 await test('welfare: survey 429 自动重试并正确识别 3 亿待领包与 GLM-5.4 余额', async () => {
+  resetWelfareRuntime({ gapMs: 0 })
   const realFetch = globalThis.fetch
   let mktTries = 0
   globalThis.fetch = async (url) => {
     const u = String(url)
     if (u.includes('/marketing/touch')) {
       mktTries++
-      if (mktTries === 1) return new Response('', { status: 429 })
+      if (mktTries === 1) return new Response('', { status: 429, headers: { 'retry-after': '0' } })
       return new Response(JSON.stringify({
         code: 0,
         data: {
@@ -216,6 +222,7 @@ await test('welfare: survey 429 自动重试并正确识别 3 亿待领包与 GL
   }
 })
 await test('pool: 1004 无资格记忆持久化 + 单个 captchaSession 复用 + clearIneligible', async () => {
+  resetWelfareRuntime({ gapMs: 0 })
   const pool = makePool()
   pool.entries.set('zc-1004', {
     id: 'zc-1004',
@@ -328,6 +335,7 @@ await test('pool: 1004 无资格记忆持久化 + 单个 captchaSession 复用 +
   }
 })
 await test('A4: per-plan getVerification 每活动现取一枚验证码 + 3007 重试', async () => {
+  resetWelfareRuntime({ gapMs: 0 })
   let solved = 0
   const plans = [
     { planId: 'p1', name: 'P1', claimable: true },
@@ -366,6 +374,120 @@ await test('A4: per-plan getVerification 每活动现取一枚验证码 + 3007 �
   } finally {
     globalThis.fetch = realFetch
   }
+})
+await test('welfare: claim() 429 空体退避重试 + 3007 重试保留 1004 noPermission + data.message 提取', async () => {
+  resetWelfareRuntime({ gapMs: 0 })
+  const realFetch = globalThis.fetch
+  let claimTries = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/billing/claim')) {
+      claimTries++
+      if (claimTries === 1) return new Response('', { status: 429, headers: { 'retry-after': '0' } })
+      return new Response(JSON.stringify({ code: 0, message: 'claimed-after-429' }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+  }
+  try {
+    const r = await welfareClaim({ planToken: 'a.b.c', deviceMid: 'd' }, '4.2.1', 'plan-429', { captchaVerifyParam: 'vp-1', captchaRegion: 'cn' })
+    assert.strictEqual(claimTries, 2, '429 空体应自动重试一次')
+    assert.strictEqual(r.ok, true)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+
+  let seq = 0
+  const usedParams = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes('/billing/claim')) {
+      usedParams.push(init.headers['X-Aliyun-Captcha-Verify-Param'])
+      if (usedParams.length <= 2) return new Response(JSON.stringify({ code: 3007 }), { status: 400 })
+      return new Response(JSON.stringify({ code: 1004, data: { message: 'plan quota exhausted' } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+  }
+  try {
+    const r = await welfareClaimAll(
+      { planToken: 'a.b.c', deviceMid: 'd' },
+      '4.2.1',
+      { getVerification: async () => ({ captchaVerifyParam: `p-${++seq}`, captchaRegion: 'cn' }) },
+      { plans: [{ planId: 'plan-x', name: 'Plan X', claimable: true }], balances: [], serverTime: 1 },
+    )
+    assert.strictEqual(usedParams.length, 3, '3007 应支持最多 2 次换码重试')
+    assert.strictEqual(new Set(usedParams).size, 3, '每次重试必须使用全新验证码')
+    assert.strictEqual(r.failed.length, 1)
+    assert.strictEqual(r.failed[0].noPermission, true, '重试分支必须保留 noPermission 标记')
+    assert.ok(r.failed[0].error.includes('plan quota exhausted'), '应提取 data.message 真实原因')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+await test('welfare & pool: 动态 captchaConfig 拉取 + 探测失败不被吞成「暂无待领取福利」 + 领取中跳过被动刷新', async () => {
+  resetWelfareRuntime({ gapMs: 0 })
+  const realFetch = globalThis.fetch
+  let receivedCfg = null
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/client/configs')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { configs: { captcha: { enabled: true, region: 'sgp', prefix: 'dynpfx', sceneId: 'dynscene' } } },
+      }), { status: 200 })
+    }
+    if (u.includes('/marketing/touch')) {
+      return new Response('', { status: 429, headers: { 'retry-after': '0' } })
+    }
+    if (u.includes('/billing/balance')) {
+      return new Response(JSON.stringify({ code: 0, data: { server_time: 1795778540, plans: [], balances: [] } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 0, data: { plans: [] } }), { status: 200 })
+  }
+  try {
+    const cfg = await fetchClientCaptchaConfig({ planToken: 'a.b.c', deviceMid: 'mid' }, '4.2.1', { force: true })
+    assert.deepStrictEqual(cfg, { region: 'sgp', prefix: 'dynpfx', sceneId: 'dynscene' })
+
+    const snap = await survey({ planToken: 'a.b.c', deviceMid: 'mid' }, '4.2.1', { includePreview: false })
+    assert.strictEqual(snap.surveyFailed, true)
+    assert.strictEqual(snap.rateLimited, true)
+
+    const pool = makePool()
+    pool.entries.set('zc-err', {
+      id: 'zc-err', label: '限流号', source: 'external', sourceLabel: '测试',
+      dataBaseDir: sandbox, sourceRoot: sandbox, shadowed: false,
+      enabled: true, exhausted: false, error: '', updatedAt: Date.now(),
+      account: { id: 'zc-err', userId: 'uerr', provider: 'zai', cliVersion: '4.2.1', planToken: 'a.b.c', deviceMid: 'merr' },
+      client: null, snapshot: null,
+    })
+    pool._claiming = true
+    const skippedRefresh = await pool.refreshAll(false)
+    assert.strictEqual(skippedRefresh.length, 1)
+    assert.strictEqual(pool.entries.get('zc-err').snapshot, null, '领取中不应触发被动刷新')
+    pool._claiming = false
+
+    const res = await pool.claimAll({
+      captchaSessionFactory: (c) => { receivedCfg = c; return { solveNext: async () => ({ param: 'x', region: 'cn' }), close: async () => {} } },
+    })
+    assert.strictEqual(res[0].skipped.length, 0, '探测失败不得伪装成暂无待领取')
+    assert.strictEqual(res[0].failed.length, 1)
+    assert.ok(res[0].failed[0].error.includes('429'), '应透传真实 429 原因')
+    assert.strictEqual(receivedCfg, null, '无待领号时不启动浏览器会话')
+  } finally {
+    globalThis.fetch = realFetch
+    resetWelfareRuntime({ gapMs: 0 })
+  }
+})
+await test('captcha: 动态配置归一化 + 错误分类 + 空闲端口分配', async () => {
+  assert.deepStrictEqual(normalizeCaptchaConfig(undefined), DEFAULT_CAPTCHA_CONFIG)
+  assert.deepStrictEqual(normalizeCaptchaConfig({ prefix: 'p2', sceneId: 's2' }), { region: 'cn', prefix: 'p2', sceneId: 's2' })
+  const fakeParam = 'eyJ' + 'a'.repeat(120)
+  assert.strictEqual(parseCaptchaResult({ ok: true, param: fakeParam }), fakeParam)
+  assert.throws(() => parseCaptchaResult({ ok: false, code: 'TIMEOUT', detail: 'x' }), (e) => e.code === 'CAPTCHA_TIMEOUT')
+  assert.throws(() => parseCaptchaResult({ ok: false, code: 'DUPLICATE', detail: 'F008' }), (e) => e.code === 'CAPTCHA_DUPLICATE')
+  assert.throws(() => parseCaptchaResult({ ok: false, code: 'INTERACTIVE', detail: 'F001' }), (e) => e.code === 'CAPTCHA_INTERACTIVE')
+  assert.throws(() => parseCaptchaResult({ ok: false, code: 'SCRIPT_LOAD_FAILED', detail: 'net' }), (e) => e.code === 'CAPTCHA_SCRIPT_LOAD')
+  const port = await pickFreePort()
+  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535)
 })
 
 // ── calllog.js：tokensOf ──────────────────────────────────────────────────────
