@@ -602,6 +602,43 @@ await test('direct-channel: 非 SSE JSON 显式抛错 + CRLF SSE 正常解析', 
     globalThis.fetch = realFetch
   }
 })
+await test('direct-channel: HTTP 429 / 3009 模型繁忙首包前退避重试并成功恢复', async () => {
+  const realFetch = globalThis.fetch
+  let tries = 0
+  globalThis.fetch = async () => {
+    tries++
+    if (tries === 1) {
+      return new Response('{"code":3009,"msg":"Model is busy. Please try again later or switch models."}', {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const sseBody = [
+      'event: message_start\n',
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\n',
+      'event: content_block_delta\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"RECOVERED"}}\n\n',
+      'event: message_delta\n',
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+      'event: message_stop\n',
+      'data: {"type":"message_stop"}\n\n',
+    ].join('')
+    return new Response(sseBody, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+    })
+  }
+  try {
+    const chunks = []
+    for await (const c of streamDirectCall({ planToken: 'p', deviceMid: 'm', modelId: 'GLM-5.4', messages: [{ role: 'user', content: 'hi' }] })) {
+      chunks.push(c)
+    }
+    assert.strictEqual(tries, 2, '3009 应自动短暂退避重试')
+    assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text === 'RECOVERED'))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
 
 console.log(results.join('\n'))
 console.log(process.exitCode ? '\n== 存在失败 ==' : '\n== 全部通过 ==')
