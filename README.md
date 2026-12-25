@@ -229,9 +229,10 @@ AccountPool.pick()  ──►  AppServerClient（每账号一个常驻进程）
 
 ## 已知边界
 
-- **start-plan 模型通道仍受上游 3012 闸门限制。** 插件已把验证码正确注入
-  （已验证 `headersApplied` 契约生效），但 3.18.2 的服务端同时校验客户端签名，
-  仅靠验证码不足以通过。领取侧不受影响。
+> [!WARNING]
+> **直连通道（`direct`）存在上游风控封禁风险。** 上游会对被判定为非官方客户端/反代调用的账号返回 `HTTP 405 code=3012` 并禁用 Start Plan（`"Your Start Plan has been disabled for misuse, such as proxying it to non-ZCode clients."`）。插件自 `v0.4.5` 起已区分「账号级禁用（`ACCOUNT_DISABLED`，自动停用该账号并透传上游原文）」与「客户端/信封不被支持（`GATE_3012`，提示切回 CLI）」，默认且推荐使用官方 **`cli` 通道**，切勿将 `direct` 视为免风控通道。
+
+- **start-plan 模型通道受上游 3012 闸门与风控策略限制。** 遇到 `3012` 时请先查看插件透传的上游原文：若是 `disabled for misuse` 说明该账号 Start Plan 已被禁用（应停用该账号并避免继续撞风控）；若是 `Unsupported client` 则说明请求信封或客户端版本不被支持。
 - 网关不支持工具调用透传（CLI 的工具集不对外）。
 - 图片输入取决于 CLI 侧是否支持，插件当前按纯文本处理。
 

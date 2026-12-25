@@ -639,6 +639,34 @@ await test('direct-channel: HTTP 429 / 3009 模型繁忙首包前退避重试并
     globalThis.fetch = realFetch
   }
 })
+await test('direct-channel: 区分 3012 账号禁用 (ACCOUNT_DISABLED) 与客户端拒绝 (GATE_3012) 并透传原文', async () => {
+  const realFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ code: 3012, msg: 'Your Start Plan has been disabled for misuse, such as proxying it to non-ZCode clients.' }),
+      { status: 405, headers: { 'content-type': 'application/json' } },
+    )
+    let err1 = null
+    try {
+      for await (const _ of streamDirectCall({ planToken: 'p', deviceMid: 'm', modelId: 'GLM-5.4', messages: [{ role: 'user', content: 'hi' }] })) {}
+    } catch (e) { err1 = e }
+    assert.ok(err1 && err1.code === 'ACCOUNT_DISABLED', `应分类为 ACCOUNT_DISABLED，实际=${err1?.code}`)
+    assert.ok(err1.message.includes('disabled for misuse'), '应透传上游禁用原文')
+
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ code: 3012, msg: 'Unsupported client. Please use the official ZCode client.' }),
+      { status: 405, headers: { 'content-type': 'application/json' } },
+    )
+    let err2 = null
+    try {
+      for await (const _ of streamDirectCall({ planToken: 'p', deviceMid: 'm', modelId: 'GLM-5.4', messages: [{ role: 'user', content: 'hi' }] })) {}
+    } catch (e) { err2 = e }
+    assert.ok(err2 && err2.code === 'GATE_3012', `应分类为 GATE_3012，实际=${err2?.code}`)
+    assert.ok(err2.message.includes('Unsupported client'), '应透传上游客户端拒绝原文')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
 
 console.log(results.join('\n'))
 console.log(process.exitCode ? '\n== 存在失败 ==' : '\n== 全部通过 ==')
